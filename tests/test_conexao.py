@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import host
-from common import recv_frame, recv_json, send_json
+from common import FRAME_CLIPBOARD, FRAME_IMAGE, recv_frame, recv_json, send_json
 from seguranca import AttemptLimiter, create_client_context, generate_password
 from visualizador import ConnectionFailed, open_connection
 
@@ -80,7 +80,9 @@ class ConnectionTest(unittest.TestCase):
 
     def test_video_e_controle(self):
         video, control = self.connect()
-        self.assertTrue(recv_frame(video).startswith(b"\xff\xd8"))
+        kind, data = recv_frame(video)
+        self.assertEqual(kind, FRAME_IMAGE)
+        self.assertTrue(data.startswith(b"\xff\xd8"))
         self.assertTrue(video.version().startswith("TLS"))
         send_json(control, {"type": "move", "x": 10, "y": 20})
         send_json(control, {"type": "key", "key": "f5", "pressed": True})
@@ -94,6 +96,23 @@ class ConnectionTest(unittest.TestCase):
         control.sendall(b'{"type":"move"}\n[1]\nlixo\n\xff\n{"type":"key","key":5}\n')
         send_json(control, {"type": "key", "key": "a", "pressed": True})
         self.assertTrue(wait_for(lambda: self.keyboard.log == [("a", True)]))
+
+    def test_area_de_transferencia(self):
+        received = []
+        self.host.on_clipboard = received.append
+        video, control = self.connect()
+        big = "ação €😀\n" * 30000
+        for text in ("", "x" * 500_001, 5, big):  # so o ultimo e valido
+            send_json(control, {"type": "clipboard", "text": text})
+        self.assertTrue(wait_for(lambda: received))
+        self.assertEqual(received, [big])
+
+        self.host.send_clipboard("de lá: ç")
+        while True:
+            kind, data = recv_frame(video)
+            if kind == FRAME_CLIPBOARD:
+                break
+        self.assertEqual(data.decode("utf-8"), "de lá: ç")
 
     def test_queda_solta_teclas_e_libera_nova_sessao(self):
         video, control = self.connect()

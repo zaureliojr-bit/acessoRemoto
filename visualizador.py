@@ -12,7 +12,8 @@ import tkinter as tk
 
 from PIL import Image, ImageTk
 
-from common import recv_frame, recv_json, send_json
+from area_transferencia import CHECK_INTERVAL_MS, ClipboardSync, is_valid_text
+from common import FRAME_CLIPBOARD, FRAME_IMAGE, recv_frame, recv_json, send_json
 from seguranca import create_client_context, derive_key, make_proof, proof_matches
 from teclado import KeyForwarder
 
@@ -202,7 +203,8 @@ class ViewerWindow(tk.Toplevel):
     MAX_INITIAL_SIZE = (1024, 768)
     MIN_SIZE = (320, 240)
 
-    def __init__(self, master, host: str, video_sock, control_sock, on_lost=None):
+    def __init__(self, master, host: str, video_sock, control_sock, on_lost=None,
+                 share_clipboard=lambda: True):
         super().__init__(master)
         self.title(f"Acesso Remoto - {host}")
         self.label = tk.Label(self, bg="black")
@@ -219,6 +221,7 @@ class ViewerWindow(tk.Toplevel):
         # thread da interface. Se ela atrasar, frames velhos sao descartados.
         self._frame_lock = threading.Lock()
         self._latest_frame = None
+        self._received_text = None
         self._lost = False
 
         # Tamanho real da tela remota (definido ao chegar o primeiro frame),
@@ -232,6 +235,10 @@ class ViewerWindow(tk.Toplevel):
 
         self.keys = KeyForwarder(self.send_event)
 
+        self.share_clipboard = share_clipboard
+        self.clipboard = ClipboardSync(self)
+        self._focused = False
+
         self.label.bind("<Motion>", self.on_motion)
         self.label.bind("<Button-1>", lambda e: self.on_click("left", True))
         self.label.bind("<ButtonRelease-1>", lambda e: self.on_click("left", False))
@@ -242,7 +249,7 @@ class ViewerWindow(tk.Toplevel):
         self.label.bind("<MouseWheel>", self.on_scroll)
         self.bind("<KeyPress>", self.keys.press)
         self.bind("<KeyRelease>", self.keys.release)
-        self.bind("<FocusIn>", lambda e: AltTabRedirector.activate(self.send_event))
+        self.bind("<FocusIn>", self.on_focus_in)
         self.bind("<FocusOut>", self.on_focus_out)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -253,13 +260,22 @@ class ViewerWindow(tk.Toplevel):
 
         threading.Thread(target=self.video_loop, daemon=True).start()
         self._poll()
+        self._check_clipboard()
 
     def video_loop(self) -> None:
         try:
             while True:
-                data = recv_frame(self.video_sock)
-                if data is None:
+                frame = recv_frame(self.video_sock)
+                if frame is None:
                     break
+                kind, data = frame
+                if kind == FRAME_CLIPBOARD:
+                    text = data.decode("utf-8", "replace")
+                    with self._frame_lock:
+                        self._received_text = text
+                    continue
+                if kind != FRAME_IMAGE:
+                    continue
                 image = Image.open(io.BytesIO(data))
                 image.load()
                 with self._frame_lock:
@@ -273,6 +289,9 @@ class ViewerWindow(tk.Toplevel):
             return
         with self._frame_lock:
             image, self._latest_frame = self._latest_frame, None
+            text, self._received_text = self._received_text, None
+        if is_valid_text(text) and self.share_clipboard():
+            self.clipboard.put(text)
         if image is not None:
             self._set_image(image)
         if self._lost:
@@ -340,7 +359,28 @@ class ViewerWindow(tk.Toplevel):
         direction = 1 if event.delta > 0 else -1
         self.send_event({"type": "scroll", "dx": 0, "dy": direction})
 
+    def _check_clipboard(self) -> None:
+        if self._closed:
+            return
+        self._send_clipboard()
+        self.after(CHECK_INTERVAL_MS, self._check_clipboard)
+
+    def _send_clipboard(self) -> None:
+        # So com a janela em uso: o que e copiado aqui enquanto se trabalha
+        # em outros programas nao vai para a outra maquina a cada copia.
+        if not self._focused or not self.share_clipboard():
+            return
+        text = self.clipboard.take_new()
+        if text is not None:
+            self.send_event({"type": "clipboard", "text": text})
+
+    def on_focus_in(self, _event) -> None:
+        AltTabRedirector.activate(self.send_event)
+        self._focused = True
+        self._send_clipboard()
+
     def on_focus_out(self, _event) -> None:
+        self._focused = False
         AltTabRedirector.deactivate(self.send_event)
         self.keys.release_all()
 

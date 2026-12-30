@@ -8,6 +8,7 @@ So existe uma sessao por vez.
 import io
 import json
 import os
+import queue
 import secrets
 import socket
 import threading
@@ -18,9 +19,12 @@ from PIL import Image
 from pynput.keyboard import Controller as KeyboardController, Key
 from pynput.mouse import Button, Controller as MouseController
 
+from area_transferencia import is_valid_text
 from common import (
     DEFAULT_CONTROL_PORT,
     DEFAULT_VIDEO_PORT,
+    FRAME_CLIPBOARD,
+    FRAME_IMAGE,
     recv_json,
     send_frame,
     send_json,
@@ -38,7 +42,8 @@ keyboard = KeyboardController()
 
 HANDSHAKE_TIMEOUT = 10
 SEND_TIMEOUT = 10
-MAX_EVENT_BUFFER = 65536
+# Folga para o texto da area de transferencia, que cresce ao virar JSON.
+MAX_EVENT_BUFFER = 8 * 1024 * 1024
 
 BUTTON_MAP = {"left": Button.left, "right": Button.right, "middle": Button.middle}
 
@@ -136,6 +141,7 @@ class Session:
         self.token = secrets.token_hex(16)
         self.video = video
         self.control = None
+        self.outgoing_clipboard = queue.Queue()
         self.closed = threading.Event()
 
     def close(self) -> None:
@@ -147,13 +153,16 @@ class Session:
 class Host:
     """on_request(ip) -> bool: pergunta se a conexao e permitida (bloqueante).
     on_session(ip ou None): avisa quando um acesso comeca ou termina.
-    Ambos sao chamados fora da thread da interface."""
+    on_clipboard(texto): grava na area de transferencia; deve retornar so
+    depois de gravar, para um Ctrl+V logo em seguida colar o texto certo.
+    Todos sao chamados fora da thread da interface."""
 
-    def __init__(self, password: str, on_request=None, on_session=None,
+    def __init__(self, password: str, on_request=None, on_session=None, on_clipboard=None,
                  monitor=1, quality=60, fps=15, bind="0.0.0.0",
                  video_port=DEFAULT_VIDEO_PORT, control_port=DEFAULT_CONTROL_PORT):
         self.on_request = on_request or (lambda ip: True)
         self.on_session = on_session or (lambda ip: None)
+        self.on_clipboard = on_clipboard or (lambda text: None)
         self.monitor = monitor
         self.quality = quality
         self.fps = fps
@@ -179,6 +188,12 @@ class Host:
             session = self._session
         if session:
             session.close()
+
+    def send_clipboard(self, text: str) -> None:
+        with self._lock:
+            session = self._session
+        if session:
+            session.outgoing_clipboard.put(text)
 
     def start(self) -> None:
         video_sock = self._make_listener(self.video_port)
@@ -284,6 +299,9 @@ class Host:
         with mss.MSS() as sct:
             while not session.closed.is_set():
                 start = time.monotonic()
+                while not session.outgoing_clipboard.empty():
+                    text = session.outgoing_clipboard.get()
+                    send_frame(session.video, FRAME_CLIPBOARD, text.encode("utf-8", "replace"))
                 try:
                     shot = sct.grab(self._monitor(sct))
                 except mss.exception.ScreenShotError:
@@ -293,7 +311,7 @@ class Host:
                 image = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                 buf = io.BytesIO()
                 image.save(buf, format="JPEG", quality=self.quality)
-                send_frame(session.video, buf.getvalue())
+                send_frame(session.video, FRAME_IMAGE, buf.getvalue())
                 session.closed.wait(max(0.0, interval - (time.monotonic() - start)))
 
     # ----- controle: mouse e teclado -----
@@ -322,11 +340,10 @@ class Host:
             applier.release_all()
             session.close()
 
-    @staticmethod
-    def _read_events(conn, applier: InputApplier, session: Session) -> None:
+    def _read_events(self, conn, applier: InputApplier, session: Session) -> None:
         buf = b""
         while not session.closed.is_set():
-            chunk = conn.recv(4096)
+            chunk = conn.recv(65536)
             if not chunk:
                 return
             buf += chunk
@@ -335,7 +352,12 @@ class Host:
                 if session.closed.is_set():
                     return
                 try:
-                    applier.apply(json.loads(line.decode("utf-8")))
+                    event = json.loads(line.decode("utf-8"))
+                    if isinstance(event, dict) and event.get("type") == "clipboard":
+                        if is_valid_text(event.get("text")):
+                            self.on_clipboard(event["text"])
+                    else:
+                        applier.apply(event)
                 except Exception:
                     continue  # um evento ruim nao pode derrubar o controle
             if len(buf) > MAX_EVENT_BUFFER:

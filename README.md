@@ -52,6 +52,12 @@ Na janela que abrir:
   opção volta marcada toda vez que o programa abre.
 - Durante um acesso, a máquina acessada mostra um aviso em vermelho e o
   botão **"Desconectar"**.
+- **Copiar e colar texto** funciona nos dois sentidos durante o acesso:
+  copie num computador e cole no outro (até 500 KB; imagens e arquivos
+  não). O que já estava copiado na máquina acessada antes do acesso não é
+  enviado, mas o último texto copiado na máquina que acessa vai para a
+  outra ao abrir a janela remota: cuidado com senhas. Para desligar,
+  desmarque a opção no app, em qualquer um dos dois lados.
 - As duas máquinas precisam estar na **mesma versão** do programa.
 - Todo IP que você conseguir conectar fica salvo num histórico local (no
   seu usuário do Windows, não é compartilhado com ninguém), disponível
@@ -123,7 +129,7 @@ Opções úteis do `server.py`: `--monitor N` (monitor a capturar),
 - Errar a senha 5 vezes bloqueia aquele IP por 1 minuto.
 - A senha muda a cada abertura do programa ou ao clicar em "Gerar nova
   senha", o que também encerra o acesso em andamento.
-- O `server.py` não pede autorização: quem tiver a senha entra. Use uma
+- O `server.py` não sincroniza a área de transferência e não pede autorização: quem tiver a senha entra. Use uma
   senha longa.
 - Este código não passou por uma revisão de segurança independente. Evite
   usá-lo em computadores com dados sensíveis de terceiros.

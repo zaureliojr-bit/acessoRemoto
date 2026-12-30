@@ -51,15 +51,22 @@ def recvn(sock, n: int):
     return bytes(buf)
 
 
-def send_frame(sock, data: bytes) -> None:
-    sock.sendall(struct.pack(">I", len(data)) + data)
+# Tipos de mensagem no canal de video (de quem e acessado para quem acessa).
+FRAME_IMAGE = b"I"
+FRAME_CLIPBOARD = b"C"
+
+
+def send_frame(sock, kind: bytes, data: bytes) -> None:
+    sock.sendall(struct.pack(">cI", kind, len(data)) + data)
 
 
 def recv_frame(sock):
-    header = recvn(sock, 4)
+    """Retorna (tipo, dados), ou None se a conexao terminou."""
+    header = recvn(sock, 5)
     if not header:
         return None
-    (length,) = struct.unpack(">I", header)
+    kind, length = struct.unpack(">cI", header)
     if length > MAX_FRAME:
         raise ValueError("frame grande demais")
-    return recvn(sock, length)
+    data = recvn(sock, length)
+    return None if data is None else (kind, data)

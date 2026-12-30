@@ -20,6 +20,7 @@ from tkinter import messagebox, ttk
 
 import certifi
 
+from area_transferencia import CHECK_INTERVAL_MS, ClipboardSync
 from common import DEFAULT_CONTROL_PORT, DEFAULT_VIDEO_PORT
 from host import Host
 from seguranca import generate_password
@@ -158,12 +159,21 @@ class App:
         self._build_header(container)
         self._build_host_section(container)
         self._build_client_section(container)
+
+        self.clipboard = ClipboardSync(self.root)
+        self.being_accessed = False
+        self.share_clipboard_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            container, text="Copiar e colar texto entre os computadores durante o acesso",
+            variable=self.share_clipboard_var, command=self._update_share_clipboard,
+        ).pack(anchor="w", pady=(0, 8))
         self._build_footer(container)
 
         self.host_server = Host(
             self.password,
             on_request=self.ask_permission,
             on_session=lambda ip: self.ui_queue.put(lambda: self._show_session(ip)),
+            on_clipboard=self.receive_clipboard,
         )
         try:
             self.host_server.start()
@@ -175,6 +185,7 @@ class App:
                 f"O programa já está aberto?\n\n{exc}",
             )
         self._run_ui_queue()
+        self._check_clipboard()
 
     def _run_ui_queue(self) -> None:
         self.root.after(50, self._run_ui_queue)
@@ -201,8 +212,36 @@ class App:
     def _update_ask_first(self) -> None:
         self.ask_first = self.ask_first_var.get()
 
+    # ----- copiar e colar com quem esta acessando este computador -----
+
+    def _check_clipboard(self) -> None:
+        self.root.after(CHECK_INTERVAL_MS, self._check_clipboard)
+        if self.being_accessed and self.share_clipboard_var.get():
+            text = self.clipboard.take_new()
+            if text is not None:
+                self.host_server.send_clipboard(text)
+
+    def receive_clipboard(self, text: str) -> None:
+        """Chamado pela thread do Host; espera o texto ser gravado."""
+        done = threading.Event()
+
+        def store() -> None:
+            if self.share_clipboard_var.get():
+                self.clipboard.put(text)
+            done.set()
+
+        self.ui_queue.put(store)
+        done.wait(2)
+
+    def _update_share_clipboard(self) -> None:
+        # O que foi copiado com a opcao desligada continua sendo so daqui.
+        self.clipboard.skip_current()
+
     def _show_session(self, ip) -> None:
+        self.being_accessed = bool(ip)
         if ip:
+            # O que ja estava copiado antes do acesso nao e enviado.
+            self.clipboard.skip_current()
             self.session_var.set(f"ATENÇÃO: {ip} está acessando este computador")
             self.session_label.configure(foreground="#B91C1C")
             self.disconnect_button.configure(state="normal")
@@ -347,7 +386,11 @@ class App:
         if error:
             messagebox.showerror("Acesso Remoto", f"Não foi possível conectar.\n\n{error}")
             return
-        ViewerWindow(self.root, host, *socks, on_lost=lambda: self._connection_lost(host, password))
+        ViewerWindow(
+            self.root, host, *socks,
+            on_lost=lambda: self._connection_lost(host, password),
+            share_clipboard=self.share_clipboard_var.get,
+        )
         self.remember_host(host)
 
     def _connection_lost(self, host: str, password: str) -> None:
