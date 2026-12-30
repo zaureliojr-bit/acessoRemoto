@@ -37,6 +37,7 @@ from common import (
     send_frame,
     send_line,
 )
+from teclado import KeyForwarder
 
 try:
     from version import APP_VERSION
@@ -86,22 +87,13 @@ SPECIAL_KEYS = {
     "left": Key.left,
     "right": Key.right,
     "delete": Key.delete,
+    "insert": Key.insert,
     "home": Key.home,
     "end": Key.end,
     "page_up": Key.page_up,
     "page_down": Key.page_down,
     "caps_lock": Key.caps_lock,
-}
-
-KEYSYM_MAP = {"return": "enter", "escape": "esc", "prior": "page_up", "next": "page_down"}
-PASSTHROUGH_KEYSYMS = {
-    "up", "down", "left", "right", "space", "tab", "backspace",
-    "delete", "home", "end", "caps_lock",
-}
-MODIFIER_KEYSYMS = {
-    "shift_l": "shift", "shift_r": "shift",
-    "control_l": "control", "control_r": "control",
-    "alt_l": "alt", "alt_r": "alt",
+    **{f"f{n}": getattr(Key, f"f{n}") for n in range(1, 13)},
 }
 
 
@@ -334,7 +326,7 @@ class AltTabRedirector:
     def deactivate(cls, send_key_event) -> None:
         if not IS_WINDOWS:
             return
-        if cls._active_send_event is send_key_event:
+        if cls._active_send_event == send_key_event:  # "is" falha com metodos
             cls._active_send_event = None
 
     @classmethod
@@ -383,16 +375,18 @@ class ViewerWindow(tk.Toplevel):
         self.display_size = None
         self.display_offset = (0, 0)
 
+        self.keys = KeyForwarder(self.send_event)
+
         self.label.bind("<Motion>", self.on_motion)
         self.label.bind("<Button-1>", lambda e: self.on_click("left", True))
         self.label.bind("<ButtonRelease-1>", lambda e: self.on_click("left", False))
         self.label.bind("<Button-3>", lambda e: self.on_click("right", True))
         self.label.bind("<ButtonRelease-3>", lambda e: self.on_click("right", False))
         self.label.bind("<MouseWheel>", self.on_scroll)
-        self.bind("<KeyPress>", lambda e: self.on_key(e, True))
-        self.bind("<KeyRelease>", lambda e: self.on_key(e, False))
+        self.bind("<KeyPress>", self.keys.press)
+        self.bind("<KeyRelease>", self.keys.release)
         self.bind("<FocusIn>", lambda e: AltTabRedirector.activate(self.send_event))
-        self.bind("<FocusOut>", lambda e: AltTabRedirector.deactivate(self.send_event))
+        self.bind("<FocusOut>", self.on_focus_out)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # Uma janela Toplevel nao recebe foco de teclado automaticamente no
@@ -481,27 +475,13 @@ class ViewerWindow(tk.Toplevel):
         direction = 1 if event.delta > 0 else -1
         self.send_event({"type": "scroll", "dx": 0, "dy": direction})
 
-    def on_key(self, event, pressed: bool) -> None:
-        key = self.translate_key(event)
-        if key is None:
-            return
-        self.send_event({"type": "key", "key": key, "pressed": pressed})
-
-    @staticmethod
-    def translate_key(event):
-        keysym = event.keysym.lower()
-        if keysym in KEYSYM_MAP:
-            return KEYSYM_MAP[keysym]
-        if keysym in MODIFIER_KEYSYMS:
-            return MODIFIER_KEYSYMS[keysym]
-        if keysym in PASSTHROUGH_KEYSYMS:
-            return keysym
-        if len(event.char) == 1 and event.char.isprintable():
-            return event.char
-        return None
+    def on_focus_out(self, _event) -> None:
+        AltTabRedirector.deactivate(self.send_event)
+        self.keys.release_all()
 
     def on_close(self) -> None:
         AltTabRedirector.deactivate(self.send_event)
+        self.keys.release_all()
         for sock in (self.video_sock, self.control_sock):
             if sock:
                 try:

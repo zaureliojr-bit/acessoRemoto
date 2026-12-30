@@ -50,11 +50,13 @@ SPECIAL_KEYS = {
     "left": Key.left,
     "right": Key.right,
     "delete": Key.delete,
+    "insert": Key.insert,
     "home": Key.home,
     "end": Key.end,
     "page_up": Key.page_up,
     "page_down": Key.page_down,
     "caps_lock": Key.caps_lock,
+    **{f"f{n}": getattr(Key, f"f{n}") for n in range(1, 13)},
 }
 
 
