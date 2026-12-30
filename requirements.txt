@@ -1,4 +1,5 @@
 certifi
-mss
+cryptography
+mss>=10.2.0
 pillow
 pynput

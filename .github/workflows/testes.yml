@@ -1,0 +1,51 @@
+name: Testes
+
+# Roda antes do merge. O .exe gerado aqui serve para testar: fica como
+# artefato da execucao e nao e publicado no link de download.
+on:
+  push:
+    branches-ignore:
+      - main
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Testes
+        run: python -m unittest discover -s tests -v
+
+      - name: Build AcessoRemoto.exe
+        run: pyinstaller --onefile --noconsole --name AcessoRemoto app.py
+
+      - name: Verificar se o .exe abre e aceita conexoes
+        shell: pwsh
+        run: |
+          $app = Start-Process dist/AcessoRemoto.exe -PassThru
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep 1
+            if (Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue) { $ok = $true; break }
+          }
+          Stop-Process -Name AcessoRemoto -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw "O executavel nao abriu a porta 5000 em 30 segundos" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acesso-remoto-teste
+          path: dist/AcessoRemoto.exe

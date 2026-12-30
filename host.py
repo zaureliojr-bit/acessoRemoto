@@ -1,0 +1,342 @@
+"""Lado que e acessado: transmite a tela e aplica mouse/teclado recebidos.
+
+A conexao de video autentica com a senha e abre a sessao; a de controle
+entra na mesma sessao com um codigo de uso unico recebido pela primeira.
+So existe uma sessao por vez.
+"""
+
+import io
+import json
+import os
+import secrets
+import socket
+import threading
+import time
+
+import mss
+from PIL import Image
+from pynput.keyboard import Controller as KeyboardController, Key
+from pynput.mouse import Button, Controller as MouseController
+
+from common import (
+    DEFAULT_CONTROL_PORT,
+    DEFAULT_VIDEO_PORT,
+    recv_json,
+    send_frame,
+    send_json,
+)
+from seguranca import (
+    AttemptLimiter,
+    create_server_context,
+    derive_key,
+    make_proof,
+    proof_matches,
+)
+
+mouse = MouseController()
+keyboard = KeyboardController()
+
+HANDSHAKE_TIMEOUT = 10
+SEND_TIMEOUT = 10
+MAX_EVENT_BUFFER = 65536
+
+BUTTON_MAP = {"left": Button.left, "right": Button.right, "middle": Button.middle}
+
+SPECIAL_KEYS = {
+    "enter": Key.enter,
+    "esc": Key.esc,
+    "space": Key.space,
+    "tab": Key.tab,
+    "backspace": Key.backspace,
+    "shift": Key.shift,
+    "control": Key.ctrl,
+    "alt": Key.alt,
+    "super": Key.cmd,
+    "up": Key.up,
+    "down": Key.down,
+    "left": Key.left,
+    "right": Key.right,
+    "delete": Key.delete,
+    "insert": Key.insert,
+    "home": Key.home,
+    "end": Key.end,
+    "page_up": Key.page_up,
+    "page_down": Key.page_down,
+    "caps_lock": Key.caps_lock,
+    **{f"f{n}": getattr(Key, f"f{n}") for n in range(1, 13)},
+}
+
+
+def resolve_key(name):
+    if not isinstance(name, str):
+        return None
+    if len(name) == 1:
+        return name
+    return SPECIAL_KEYS.get(name)
+
+
+def close_socket(sock) -> None:
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)  # acorda quem estiver lendo
+    except (OSError, ValueError):
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class InputApplier:
+    """Aplica os eventos recebidos e lembra o que ficou pressionado, para
+    soltar tudo se a conexao cair no meio de um clique ou atalho."""
+
+    def __init__(self, origin=(0, 0)):
+        self.origin = origin  # canto do monitor transmitido
+        self._pressed = {}  # (controlador, tecla/botao) -> controlador
+
+    def apply(self, event) -> None:
+        if not isinstance(event, dict):
+            return
+        etype = event.get("type")
+        if etype == "move":
+            mouse.position = (
+                int(event["x"]) + self.origin[0], int(event["y"]) + self.origin[1],
+            )
+        elif etype == "click":
+            self._press_or_release(mouse, BUTTON_MAP.get(event.get("button")), event)
+        elif etype == "scroll":
+            mouse.scroll(int(event.get("dx", 0)), int(event.get("dy", 0)))
+        elif etype == "key":
+            self._press_or_release(keyboard, resolve_key(event.get("key")), event)
+
+    def _press_or_release(self, controller, target, event) -> None:
+        if target is None:
+            return
+        if event.get("pressed"):
+            self._pressed[(id(controller), target)] = controller
+            controller.press(target)
+        else:
+            self._pressed.pop((id(controller), target), None)
+            controller.release(target)
+
+    def release_all(self) -> None:
+        pressed, self._pressed = self._pressed, {}
+        for (_, target), controller in pressed.items():
+            try:
+                controller.release(target)
+            except Exception:
+                pass
+
+
+class Session:
+    def __init__(self, ip: str, video):
+        self.ip = ip
+        self.token = secrets.token_hex(16)
+        self.video = video
+        self.control = None
+        self.closed = threading.Event()
+
+    def close(self) -> None:
+        self.closed.set()
+        close_socket(self.video)
+        close_socket(self.control)
+
+
+class Host:
+    """on_request(ip) -> bool: pergunta se a conexao e permitida (bloqueante).
+    on_session(ip ou None): avisa quando um acesso comeca ou termina.
+    Ambos sao chamados fora da thread da interface."""
+
+    def __init__(self, password: str, on_request=None, on_session=None,
+                 monitor=1, quality=60, fps=15, bind="0.0.0.0",
+                 video_port=DEFAULT_VIDEO_PORT, control_port=DEFAULT_CONTROL_PORT):
+        self.on_request = on_request or (lambda ip: True)
+        self.on_session = on_session or (lambda ip: None)
+        self.monitor = monitor
+        self.quality = quality
+        self.fps = fps
+        self.bind = bind
+        self.video_port = video_port
+        self.control_port = control_port
+        self.limiter = AttemptLimiter()
+        self._lock = threading.Lock()
+        self._session = None
+        self._context, self._cert = create_server_context()
+        self.set_password(password)
+
+    def set_password(self, password: str) -> None:
+        """Troca a senha e encerra o acesso em andamento, se houver."""
+        salt = os.urandom(16)
+        credentials = (salt, derive_key(password, salt))
+        with self._lock:
+            self._credentials = credentials
+        self.disconnect()
+
+    def disconnect(self) -> None:
+        with self._lock:
+            session = self._session
+        if session:
+            session.close()
+
+    def start(self) -> None:
+        video_sock = self._make_listener(self.video_port)
+        try:
+            control_sock = self._make_listener(self.control_port)
+        except OSError:
+            video_sock.close()
+            raise
+        for sock, handler in ((video_sock, self._handle_video), (control_sock, self._handle_control)):
+            threading.Thread(target=self._serve_forever, args=(sock, handler), daemon=True).start()
+
+    def _make_listener(self, port: int) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # No Windows, SO_REUSEADDR deixaria outro programa (ou uma segunda
+        # copia do app) abrir a mesma porta ao mesmo tempo.
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((self.bind, port))
+            sock.listen(5)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    def _serve_forever(self, sock, handler) -> None:
+        while True:
+            try:
+                conn, addr = sock.accept()
+            except OSError:
+                time.sleep(0.2)
+                continue
+            threading.Thread(target=self._run, args=(conn, addr[0], handler), daemon=True).start()
+
+    def _run(self, conn, ip: str, handler) -> None:
+        try:
+            conn.settimeout(HANDSHAKE_TIMEOUT)
+            conn = self._context.wrap_socket(conn, server_side=True)
+            handler(conn, ip)
+        except (OSError, ValueError):
+            pass  # conexao caiu ou o outro lado nao fala o protocolo
+        finally:
+            close_socket(conn)
+
+    # ----- video: senha, autorizacao e transmissao -----
+
+    def _handle_video(self, conn, ip: str) -> None:
+        with self._lock:
+            salt, key = self._credentials
+        nonce = secrets.token_hex(16)
+        send_json(conn, {"salt": salt.hex(), "nonce": nonce})
+        hello = recv_json(conn)
+
+        if not self.limiter.try_acquire(ip):
+            send_json(conn, {"status": "blocked"})
+            return
+        if not proof_matches(make_proof(key, "cliente", nonce, self._cert), hello.get("proof")):
+            send_json(conn, {"status": "wrong"})
+            return
+        self.limiter.success(ip)
+
+        session = Session(ip, conn)
+        with self._lock:
+            # A senha pode ter sido trocada enquanto a prova chegava.
+            stale = self._credentials[1] is not key
+            busy = self._session is not None
+            if not stale and not busy:
+                self._session = session
+        if stale or busy:
+            send_json(conn, {"status": "wrong" if stale else "busy"})
+            return
+
+        try:
+            if not self.on_request(ip):
+                send_json(conn, {"status": "denied"})
+                return
+            if session.closed.is_set():
+                return
+            send_json(conn, {
+                "status": "ok",
+                "proof": make_proof(key, "servidor", str(hello.get("nonce")), self._cert),
+                "token": session.token,
+            })
+            self.on_session(ip)
+            try:
+                self._stream(session)
+            finally:
+                self.on_session(None)
+        finally:
+            session.close()
+            with self._lock:
+                self._session = None
+
+    def _monitor(self, sct) -> dict:
+        index = self.monitor if 0 <= self.monitor < len(sct.monitors) else 1
+        return sct.monitors[index]
+
+    def _stream(self, session: Session) -> None:
+        interval = 1.0 / self.fps
+        session.video.settimeout(SEND_TIMEOUT)
+        with mss.MSS() as sct:
+            while not session.closed.is_set():
+                start = time.monotonic()
+                try:
+                    shot = sct.grab(self._monitor(sct))
+                except mss.exception.ScreenShotError:
+                    # O Windows recusa a captura durante bloqueio de tela/UAC.
+                    session.closed.wait(0.5)
+                    continue
+                image = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                buf = io.BytesIO()
+                image.save(buf, format="JPEG", quality=self.quality)
+                send_frame(session.video, buf.getvalue())
+                session.closed.wait(max(0.0, interval - (time.monotonic() - start)))
+
+    # ----- controle: mouse e teclado -----
+
+    def _handle_control(self, conn, ip: str) -> None:
+        token = recv_json(conn).get("token")
+        with self._lock:
+            session = self._session
+            ok = (
+                session is not None and session.ip == ip and session.control is None
+                and proof_matches(session.token, token)
+            )
+            if ok:
+                session.control = conn
+        send_json(conn, {"status": "ok" if ok else "denied"})
+        if not ok:
+            return
+
+        with mss.MSS() as sct:
+            monitor = self._monitor(sct)
+        applier = InputApplier((monitor["left"], monitor["top"]))
+        try:
+            conn.settimeout(None)
+            self._read_events(conn, applier, session)
+        finally:
+            applier.release_all()
+            session.close()
+
+    @staticmethod
+    def _read_events(conn, applier: InputApplier, session: Session) -> None:
+        buf = b""
+        while not session.closed.is_set():
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if session.closed.is_set():
+                    return
+                try:
+                    applier.apply(json.loads(line.decode("utf-8")))
+                except Exception:
+                    continue  # um evento ruim nao pode derrubar o controle
+            if len(buf) > MAX_EVENT_BUFFER:
+                return

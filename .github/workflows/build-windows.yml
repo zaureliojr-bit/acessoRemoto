@@ -25,6 +25,9 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
+      - name: Testes
+        run: python -m unittest discover -s tests -v
+
       - name: Definir versao do build
         shell: bash
         run: |

@@ -1,15 +1,15 @@
-"""Protocolo compartilhado entre server.py e client.py."""
+"""Protocolo compartilhado entre quem e acessado (host.py) e quem acessa
+(visualizador.py)."""
 
-import hashlib
+import json
 import struct
 
 
 DEFAULT_VIDEO_PORT = 5000
 DEFAULT_CONTROL_PORT = 5001
 
-
-def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+MAX_LINE = 4096
+MAX_FRAME = 64 * 1024 * 1024
 
 
 def send_line(sock, text: str) -> None:
@@ -23,7 +23,22 @@ def recv_line(sock) -> str:
         if not c or c == b"\n":
             break
         chars.extend(c)
+        if len(chars) > MAX_LINE:
+            raise ValueError("linha longa demais")
     return chars.decode("utf-8")
+
+
+def send_json(sock, data: dict) -> None:
+    send_line(sock, json.dumps(data))
+
+
+def recv_json(sock) -> dict:
+    """Le uma mensagem JSON. Gera ValueError se a conexao caiu ou se o
+    conteudo nao for um objeto JSON."""
+    data = json.loads(recv_line(sock))
+    if not isinstance(data, dict):
+        raise ValueError("mensagem invalida")
+    return data
 
 
 def recvn(sock, n: int):
@@ -45,4 +60,6 @@ def recv_frame(sock):
     if not header:
         return None
     (length,) = struct.unpack(">I", header)
+    if length > MAX_FRAME:
+        raise ValueError("frame grande demais")
     return recvn(sock, length)

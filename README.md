@@ -13,7 +13,8 @@ papéis ao mesmo tempo:
 
 Por baixo dos panos, a comunicação usa duas conexões TCP simples: uma
 para o vídeo (frames JPEG da tela) e outra para os comandos de controle
-(mouse/teclado, em JSON). O acesso é protegido por senha.
+(mouse/teclado, em JSON). As duas são criptografadas (TLS) e o acesso é
+protegido por senha e por uma autorização na tela de quem vai ser acessado.
 
 ## Instalação (a partir do código-fonte)
 
@@ -44,6 +45,14 @@ Na janela que abrir:
   já usados) o IP e a senha mostrados na tela da outra máquina, e clique
   em **Conectar**. Uma nova janela abre com a tela remota; mova o mouse,
   clique e digite dentro dela para controlar a outra máquina.
+- Na máquina acessada aparece um **pedido de autorização** com o IP de
+  quem está tentando entrar. Sem resposta em 30 segundos, o acesso é
+  recusado. Para acessar um computador sem ninguém na frente dele,
+  desmarque antes **"Pedir minha autorização a cada acesso"** nele; a
+  opção volta marcada toda vez que o programa abre.
+- Durante um acesso, a máquina acessada mostra um aviso em vermelho e o
+  botão **"Desconectar"**.
+- As duas máquinas precisam estar na **mesma versão** do programa.
 - Todo IP que você conseguir conectar fica salvo num histórico local (no
   seu usuário do Windows, não é compartilhado com ninguém), disponível
   no campo de IP na próxima vez. Use **"Limpar histórico"** para apagar
@@ -105,19 +114,19 @@ Opções úteis do `server.py`: `--monitor N` (monitor a capturar),
 
 ## Avisos de segurança
 
-- **Feito para uso em rede local confiável.** O tráfego de vídeo e
-  controle **não é criptografado**. Não exponha as portas 5000/5001 à
+- **Feito para uso em rede local.** Não exponha as portas 5000/5001 à
   internet (não faça port-forward no roteador).
-- A senha é comparada por hash SHA-256 na autenticação, mas a conexão em
-  si não usa TLS — qualquer pessoa na mesma rede local poderia, em
-  teoria, capturar o tráfego. Para uso doméstico numa rede Wi-Fi/cabo
-  confiável isso é geralmente aceitável, mas não é adequado para redes
-  públicas ou uso pela internet sem antes adicionar criptografia (ex.:
-  túnel TLS/SSH ou VPN).
-- A senha gerada automaticamente muda a cada abertura do programa (ou ao
-  clicar em "Gerar nova senha"), o que já reduz bastante o risco de
-  reuso — mesmo assim, evite deixar o app aberto e "ouvindo" sem
-  necessidade.
+- Vídeo e controle são criptografados com TLS. O certificado é gerado na
+  hora por cada computador; quem garante que não há um intermediário é a
+  senha, que entra no cálculo da prova trocada entre os dois lados (a
+  senha em si nunca é enviada).
+- Errar a senha 5 vezes bloqueia aquele IP por 1 minuto.
+- A senha muda a cada abertura do programa ou ao clicar em "Gerar nova
+  senha", o que também encerra o acesso em andamento.
+- O `server.py` não pede autorização: quem tiver a senha entra. Use uma
+  senha longa.
+- Este código não passou por uma revisão de segurança independente. Evite
+  usá-lo em computadores com dados sensíveis de terceiros.
 
 ## Alt+Tab e tecla Windows
 
@@ -131,8 +140,17 @@ comum recebê-las).
 
 ## Limitações conhecidas / próximos passos
 
-- Sem criptografia da conexão (TLS) — recomendado como próxima melhoria.
-- Sem suporte a múltiplos clientes simultâneos por servidor.
+- Um acesso por vez em cada computador.
 - Sem transferência de arquivos (pode ser adicionada depois).
 - No Linux/Wayland, controle remoto de mouse/teclado não funciona
   (limitação do `pynput`); funciona normalmente em X11 e Windows.
+
+## Testes
+
+```bash
+python -m unittest discover -s tests
+```
+
+A cada push fora do `main`, o workflow **Testes** roda os testes no
+Windows e gera um `AcessoRemoto.exe` de teste, disponível nos artefatos da
+execução (aba Actions).
