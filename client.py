@@ -26,24 +26,7 @@ from common import (
     recv_line,
     send_line,
 )
-
-KEYSYM_MAP = {
-    "return": "enter",
-    "escape": "esc",
-    "prior": "page_up",
-    "next": "page_down",
-}
-
-PASSTHROUGH_KEYSYMS = {
-    "up", "down", "left", "right", "space", "tab", "backspace",
-    "delete", "home", "end", "caps_lock",
-}
-
-MODIFIER_KEYSYMS = {
-    "shift_l": "shift", "shift_r": "shift",
-    "control_l": "control", "control_r": "control",
-    "alt_l": "alt", "alt_r": "alt",
-}
+from teclado import KeyForwarder
 
 # ---------- Redireciona Alt+Tab / tecla Windows para a maquina remota ----------
 
@@ -123,7 +106,7 @@ class AltTabRedirector:
     def deactivate(cls, send_key_event) -> None:
         if not IS_WINDOWS:
             return
-        if cls._active_send_event is send_key_event:
+        if cls._active_send_event == send_key_event:  # "is" falha com metodos
             cls._active_send_event = None
 
     @classmethod
@@ -170,16 +153,18 @@ class RemoteClient:
         self.label.pack(fill="both", expand=True)
         self.root.minsize(*self.MIN_SIZE)
 
+        self.keys = KeyForwarder(self.send_event)
+
         self.label.bind("<Motion>", self.on_motion)
         self.label.bind("<Button-1>", lambda e: self.on_click("left", True))
         self.label.bind("<ButtonRelease-1>", lambda e: self.on_click("left", False))
         self.label.bind("<Button-3>", lambda e: self.on_click("right", True))
         self.label.bind("<ButtonRelease-3>", lambda e: self.on_click("right", False))
         self.label.bind("<MouseWheel>", self.on_scroll)
-        self.root.bind("<KeyPress>", lambda e: self.on_key(e, True))
-        self.root.bind("<KeyRelease>", lambda e: self.on_key(e, False))
+        self.root.bind("<KeyPress>", self.keys.press)
+        self.root.bind("<KeyRelease>", self.keys.release)
         self.root.bind("<FocusIn>", lambda e: AltTabRedirector.activate(self.send_event))
-        self.root.bind("<FocusOut>", lambda e: AltTabRedirector.deactivate(self.send_event))
+        self.root.bind("<FocusOut>", self.on_focus_out)
         self.root.after(150, self.root.focus_force)
 
     def connect(self) -> None:
@@ -199,8 +184,13 @@ class RemoteClient:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.mainloop()
 
+    def on_focus_out(self, _event) -> None:
+        AltTabRedirector.deactivate(self.send_event)
+        self.keys.release_all()
+
     def on_close(self) -> None:
         AltTabRedirector.deactivate(self.send_event)
+        self.keys.release_all()
         self.root.destroy()
 
     def video_loop(self) -> None:
@@ -267,24 +257,6 @@ class RemoteClient:
     def on_scroll(self, event) -> None:
         direction = 1 if event.delta > 0 else -1
         self.send_event({"type": "scroll", "dx": 0, "dy": direction})
-
-    def on_key(self, event, pressed: bool) -> None:
-        key = self.translate_key(event)
-        if key is None:
-            return
-        self.send_event({"type": "key", "key": key, "pressed": pressed})
-
-    def translate_key(self, event):
-        keysym = event.keysym.lower()
-        if keysym in KEYSYM_MAP:
-            return KEYSYM_MAP[keysym]
-        if keysym in MODIFIER_KEYSYMS:
-            return MODIFIER_KEYSYMS[keysym]
-        if keysym in PASSTHROUGH_KEYSYMS:
-            return keysym
-        if len(event.char) == 1 and event.char.isprintable():
-            return event.char
-        return None
 
 
 def main() -> None:
