@@ -7,10 +7,12 @@ senha exibidos na tela dele.
 """
 
 import json
+import math
 import queue
 import socket
 import ssl
 import threading
+import time
 import tkinter as tk
 import urllib.error
 import urllib.request
@@ -55,15 +57,28 @@ def fetch_latest_version():
         return None, str(exc)
 
 
-def local_ip() -> str:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def is_test_build(version: str) -> bool:
+    """Versoes que nao sairam do main: nao ha como saber se a publicada e
+    mais nova ou mais antiga do que elas."""
+    return version == "dev" or version.startswith("teste-")
+
+
+def local_ip():
+    """IP deste computador na rede local, ou None. Pode demorar se nao houver
+    rota para a internet; use fora da thread da interface."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            # Em UDP, connect so escolhe a placa de rede; nada e enviado.
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+        except OSError:
+            pass
     try:
-        sock.connect(("8.8.8.8", 80))
-        return sock.getsockname()[0]
+        addresses = socket.gethostbyname_ex(socket.gethostname())[2]
     except OSError:
-        return "127.0.0.1"
-    finally:
-        sock.close()
+        return None
+    # 127.* e so desta maquina; 169.254.* e placa sem rede de verdade.
+    return next((ip for ip in addresses if not ip.startswith(("127.", "169.254."))), None)
 
 
 HISTORY_PATH = Path.home() / ".acesso_remoto_historico.json"
@@ -91,15 +106,17 @@ class PermissionDialog(tk.Toplevel):
     """Pergunta se um acesso e permitido; sem resposta no prazo, recusa."""
 
     SECONDS = 30
+    TICK_MS = 200
 
-    def __init__(self, master, ip: str, on_answer):
+    def __init__(self, master, ip: str, on_answer, gone: threading.Event):
         super().__init__(master)
         self.title("Pedido de acesso")
         self.resizable(False, False)
         self.attributes("-topmost", True)
         self._on_answer = on_answer
+        self._gone = gone  # quem pediu desistiu
         self._answered = False
-        self._remaining = self.SECONDS
+        self._deadline = time.monotonic() + self.SECONDS
 
         frame = ttk.Frame(self, padding=16)
         frame.pack()
@@ -120,12 +137,12 @@ class PermissionDialog(tk.Toplevel):
     def _tick(self) -> None:
         if self._answered:
             return
-        if self._remaining <= 0:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0 or self._gone.is_set():
             self.answer(False)
             return
-        self.deny_button.configure(text=f"Recusar ({self._remaining}s)")
-        self._remaining -= 1
-        self.after(1000, self._tick)
+        self.deny_button.configure(text=f"Recusar ({math.ceil(remaining)}s)")
+        self.after(self.TICK_MS, self._tick)
 
     def answer(self, allowed: bool) -> None:
         if self._answered:
@@ -186,6 +203,14 @@ class App:
             )
         self._run_ui_queue()
         self._check_clipboard()
+        threading.Thread(target=self._watch_ip, daemon=True).start()
+
+    def _watch_ip(self) -> None:
+        # O IP muda ao trocar de rede, ou aparece depois de abrir o programa.
+        while True:
+            ip = local_ip() or "sem rede"
+            self.ui_queue.put(lambda ip=ip: self.ip_var.set(ip))
+            time.sleep(10)
 
     def _run_ui_queue(self) -> None:
         self.root.after(50, self._run_ui_queue)
@@ -198,12 +223,12 @@ class App:
 
     # ----- autorizacao de quem quer acessar este computador -----
 
-    def ask_permission(self, ip: str) -> bool:
+    def ask_permission(self, ip: str, gone: threading.Event) -> bool:
         """Chamado pela thread do Host; espera a resposta da pessoa."""
         if not self.ask_first:
             return True
         answer = queue.Queue()
-        self.ui_queue.put(lambda: PermissionDialog(self.root, ip, answer.put))
+        self.ui_queue.put(lambda: PermissionDialog(self.root, ip, answer.put, gone))
         try:
             return answer.get(timeout=PermissionDialog.SECONDS + 5)
         except queue.Empty:
@@ -264,11 +289,12 @@ class App:
         frame.columnconfigure(1, weight=1)
 
         ttk.Label(frame, text="Seu IP na rede local:").grid(row=0, column=0, sticky="w")
-        ttk.Label(frame, text=local_ip(), style="Value.TLabel").grid(
+        self.ip_var = tk.StringVar(value="procurando...")
+        ttk.Label(frame, textvariable=self.ip_var, style="Value.TLabel").grid(
             row=0, column=1, sticky="w", padx=(6, 6)
         )
         ttk.Button(
-            frame, text="Copiar", width=8, command=lambda: self.copy_to_clipboard(local_ip())
+            frame, text="Copiar", width=8, command=lambda: self.copy_to_clipboard(self.ip_var.get())
         ).grid(row=0, column=2, sticky="e")
 
         ttk.Label(frame, text="Senha de acesso:").grid(row=1, column=0, sticky="w", pady=(6, 0))
@@ -425,6 +451,13 @@ class App:
         if not latest_tag or latest_tag == APP_VERSION:
             messagebox.showinfo(
                 "Verificar atualizações", f"Você já está com a versão mais recente ({APP_VERSION})."
+            )
+            return
+        if is_test_build(APP_VERSION):
+            messagebox.showinfo(
+                "Verificar atualizações",
+                f"Esta é uma versão de teste ({APP_VERSION}). A versão publicada é {latest_tag}, "
+                "e pode ser mais antiga do que esta.",
             )
             return
         if messagebox.askyesno(

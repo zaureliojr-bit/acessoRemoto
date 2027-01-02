@@ -12,7 +12,15 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import host
-from common import FRAME_CLIPBOARD, FRAME_IMAGE, recv_frame, recv_json, send_json
+from common import (
+    FRAME_CLIPBOARD,
+    FRAME_IMAGE,
+    FRAME_KEEPALIVE,
+    PROTOCOL_VERSION,
+    recv_frame,
+    recv_json,
+    send_json,
+)
 from seguranca import AttemptLimiter, create_client_context, generate_password
 from visualizador import ConnectionFailed, open_connection
 
@@ -55,7 +63,7 @@ class ConnectionTest(unittest.TestCase):
         self.allow = True
         self.ports = (free_port(), free_port())
         self.host = host.Host(
-            "certa", on_request=lambda ip: self.allow, on_session=self.sessions.append,
+            "certa", on_request=lambda ip, gone: self.allow, on_session=self.sessions.append,
             bind="127.0.0.1", video_port=self.ports[0], control_port=self.ports[1],
         )
         self.host.start()
@@ -113,6 +121,84 @@ class ConnectionTest(unittest.TestCase):
             if kind == FRAME_CLIPBOARD:
                 break
         self.assertEqual(data.decode("utf-8"), "de lá: ç")
+
+    def test_captura_recusada_mantem_conexao(self):
+        video, _ = self.connect()
+        error = host.mss.exception.ScreenShotError("tela bloqueada")
+        with mock.patch.object(type(host.mss.MSS()), "grab", side_effect=error):
+            while recv_frame(video)[0] != FRAME_KEEPALIVE:
+                pass
+        while recv_frame(video)[0] != FRAME_IMAGE:  # a imagem volta depois
+            pass
+
+    def test_desistir_do_pedido_libera_o_computador(self):
+        asked = threading.Event()
+
+        def wait_until_gone(ip, gone):
+            asked.set()
+            gone.wait(10)
+            return True  # autorizou tarde demais
+
+        self.host.on_request = wait_until_gone
+        sock = socket.create_connection(("127.0.0.1", self.ports[0]), timeout=5)
+        with mock.patch("visualizador._open_tls") as open_tls:
+            client = create_client_context().wrap_socket(sock)
+            open_tls.return_value = client
+            threading.Thread(
+                target=lambda: self.assertRaises(ConnectionFailed, self.connect), daemon=True
+            ).start()
+            self.assertTrue(asked.wait(5))
+        sock_closed = time.monotonic()
+        client.shutdown(socket.SHUT_RDWR)
+        self.assertTrue(wait_for(lambda: self.host._session is None, 3))
+        self.assertLess(time.monotonic() - sock_closed, 3)
+        self.assertEqual(self.sessions, [])
+
+    def test_limite_de_conexoes_sem_senha(self):
+        socks = [socket.create_connection(("127.0.0.1", self.ports[0]), timeout=3) for _ in range(30)]
+        for sock in socks:
+            self.addCleanup(sock.close)
+        for sock in socks[host.MAX_PENDING_PER_IP:]:
+            try:
+                self.assertEqual(sock.recv(1), b"")
+            except ConnectionError:
+                pass
+        for sock in socks:
+            sock.close()
+        self.assertTrue(wait_for(lambda: not self.host._pending._ips))
+        self.connect()
+
+    def test_conexao_parada_expira(self):
+        with mock.patch.object(host, "PENDING_TIMEOUT", 0.3):
+            with socket.create_connection(("127.0.0.1", self.ports[0]), timeout=5) as sock:
+                start = time.monotonic()
+                try:
+                    self.assertEqual(sock.recv(1), b"")
+                except ConnectionError:
+                    pass
+                self.assertLess(time.monotonic() - start, 3)
+
+    def test_versao_antiga_tem_aviso_claro(self):
+        """O programa antigo atende sem TLS: ora encerra, ora fica mudo."""
+        for answer in (b"", b"FAIL\n", None):
+            with self.subTest(answer=answer), mock.patch("visualizador.CONNECT_TIMEOUT", 0.5):
+                with socket.create_server(("127.0.0.1", 0)) as listener:
+                    def old_program():
+                        conn, _ = listener.accept()
+                        with conn:
+                            conn.recv(4096)
+                            if answer is None:
+                                time.sleep(1)
+                            else:
+                                conn.sendall(answer)
+                    threading.Thread(target=old_program, daemon=True).start()
+                    with self.assertRaises(ConnectionFailed) as ctx:
+                        open_connection("127.0.0.1", "x", listener.getsockname()[1], 1)
+                    self.assertIn("mesma versão", str(ctx.exception))
+
+    def test_protocolo_diferente_tem_aviso_claro(self):
+        with mock.patch.object(host, "PROTOCOL_VERSION", 99):
+            self.assert_refused("mesma versão")
 
     def test_queda_solta_teclas_e_libera_nova_sessao(self):
         video, control = self.connect()
@@ -191,7 +277,7 @@ class ConnectionTest(unittest.TestCase):
         def impostor():
             conn, _ = listener.accept()
             with context.wrap_socket(conn, server_side=True) as sock:
-                send_json(sock, {"salt": "00", "nonce": "x"})
+                send_json(sock, {"version": PROTOCOL_VERSION, "salt": "00", "nonce": "x"})
                 recv_json(sock)
                 send_json(sock, {"status": "ok", "proof": "x", "token": "x"})
 

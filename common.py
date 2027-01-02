@@ -8,6 +8,9 @@ import struct
 DEFAULT_VIDEO_PORT = 5000
 DEFAULT_CONTROL_PORT = 5001
 
+# Aumentar quando uma mudanca impedir versoes diferentes de conversar.
+PROTOCOL_VERSION = 2
+
 MAX_LINE = 4096
 MAX_FRAME = 64 * 1024 * 1024
 
@@ -54,6 +57,7 @@ def recvn(sock, n: int):
 # Tipos de mensagem no canal de video (de quem e acessado para quem acessa).
 FRAME_IMAGE = b"I"
 FRAME_CLIPBOARD = b"C"
+FRAME_KEEPALIVE = b"K"  # sem imagem no momento, mas a conexao segue viva
 
 
 def send_frame(sock, kind: bytes, data: bytes) -> None:

@@ -10,6 +10,7 @@ import json
 import os
 import queue
 import secrets
+import select
 import socket
 import threading
 import time
@@ -25,6 +26,8 @@ from common import (
     DEFAULT_VIDEO_PORT,
     FRAME_CLIPBOARD,
     FRAME_IMAGE,
+    FRAME_KEEPALIVE,
+    PROTOCOL_VERSION,
     recv_json,
     send_frame,
     send_json,
@@ -42,6 +45,10 @@ keyboard = KeyboardController()
 
 HANDSHAKE_TIMEOUT = 10
 SEND_TIMEOUT = 10
+# Conexoes que ainda nao provaram conhecer a senha.
+MAX_PENDING_PER_IP = 5
+MAX_PENDING = 50
+PENDING_TIMEOUT = 15
 # Folga para o texto da area de transferencia, que cresce ao virar JSON.
 MAX_EVENT_BUFFER = 8 * 1024 * 1024
 
@@ -68,6 +75,11 @@ SPECIAL_KEYS = {
     "page_up": Key.page_up,
     "page_down": Key.page_down,
     "caps_lock": Key.caps_lock,
+    "num_lock": Key.num_lock,
+    "scroll_lock": Key.scroll_lock,
+    "print_screen": Key.print_screen,
+    "pause": Key.pause,
+    "menu": Key.menu,
     **{f"f{n}": getattr(Key, f"f{n}") for n in range(1, 13)},
 }
 
@@ -150,8 +162,59 @@ class Session:
         close_socket(self.control)
 
 
+class PendingConnections:
+    """Limita quantas conexoes sem senha ficam abertas, e por quanto tempo."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._ips = []
+
+    def enter(self, ip: str) -> bool:
+        with self._lock:
+            if len(self._ips) >= MAX_PENDING or self._ips.count(ip) >= MAX_PENDING_PER_IP:
+                return False
+            self._ips.append(ip)
+            return True
+
+    def leave(self, ip: str) -> None:
+        with self._lock:
+            self._ips.remove(ip)
+
+
+class Connection:
+    """Uma conexao recebida; conta como pendente ate authenticated()."""
+
+    def __init__(self, sock, ip: str, pending: PendingConnections):
+        self.sock = sock
+        self.ip = ip
+        self._pending = pending
+        self._lock = threading.Lock()
+        self._waiting = True
+        self._timer = threading.Timer(PENDING_TIMEOUT, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._waiting:
+                close_socket(self.sock)
+
+    def authenticated(self) -> None:
+        with self._lock:
+            if not self._waiting:
+                return
+            self._waiting = False
+        self._timer.cancel()
+        self._pending.leave(self.ip)
+
+    def close(self) -> None:
+        close_socket(self.sock)
+        self.authenticated()
+
+
 class Host:
-    """on_request(ip) -> bool: pergunta se a conexao e permitida (bloqueante).
+    """on_request(ip, desistiu) -> bool: pergunta se a conexao e permitida
+    (bloqueante); "desistiu" e um Event ativado se quem pediu for embora.
     on_session(ip ou None): avisa quando um acesso comeca ou termina.
     on_clipboard(texto): grava na area de transferencia; deve retornar so
     depois de gravar, para um Ctrl+V logo em seguida colar o texto certo.
@@ -160,7 +223,7 @@ class Host:
     def __init__(self, password: str, on_request=None, on_session=None, on_clipboard=None,
                  monitor=1, quality=60, fps=15, bind="0.0.0.0",
                  video_port=DEFAULT_VIDEO_PORT, control_port=DEFAULT_CONTROL_PORT):
-        self.on_request = on_request or (lambda ip: True)
+        self.on_request = on_request or (lambda ip, gone: True)
         self.on_session = on_session or (lambda ip: None)
         self.on_clipboard = on_clipboard or (lambda text: None)
         self.monitor = monitor
@@ -170,6 +233,7 @@ class Host:
         self.video_port = video_port
         self.control_port = control_port
         self.limiter = AttemptLimiter()
+        self._pending = PendingConnections()
         self._lock = threading.Lock()
         self._session = None
         self._context, self._cert = create_server_context()
@@ -228,26 +292,37 @@ class Host:
             except OSError:
                 time.sleep(0.2)
                 continue
+            if not self._pending.enter(addr[0]):
+                close_socket(conn)
+                continue
             threading.Thread(target=self._run, args=(conn, addr[0], handler), daemon=True).start()
 
     def _run(self, conn, ip: str, handler) -> None:
+        connection = Connection(conn, ip, self._pending)
         try:
             conn.settimeout(HANDSHAKE_TIMEOUT)
-            conn = self._context.wrap_socket(conn, server_side=True)
-            handler(conn, ip)
+            connection.sock = self._context.wrap_socket(
+                conn, server_side=True, do_handshake_on_connect=False
+            )
+            connection.sock.do_handshake()
+            handler(connection)
         except (OSError, ValueError):
             pass  # conexao caiu ou o outro lado nao fala o protocolo
         finally:
-            close_socket(conn)
+            connection.close()
 
     # ----- video: senha, autorizacao e transmissao -----
 
-    def _handle_video(self, conn, ip: str) -> None:
+    def _handle_video(self, connection: Connection) -> None:
+        conn, ip = connection.sock, connection.ip
         with self._lock:
             salt, key = self._credentials
         nonce = secrets.token_hex(16)
-        send_json(conn, {"salt": salt.hex(), "nonce": nonce})
+        send_json(conn, {"version": PROTOCOL_VERSION, "salt": salt.hex(), "nonce": nonce})
         hello = recv_json(conn)
+        if hello.get("version") != PROTOCOL_VERSION:
+            send_json(conn, {"status": "version"})
+            return
 
         if not self.limiter.try_acquire(ip):
             send_json(conn, {"status": "blocked"})
@@ -256,6 +331,7 @@ class Host:
             send_json(conn, {"status": "wrong"})
             return
         self.limiter.success(ip)
+        connection.authenticated()
 
         session = Session(ip, conn)
         with self._lock:
@@ -269,7 +345,7 @@ class Host:
             return
 
         try:
-            if not self.on_request(ip):
+            if not self._ask(session):
                 send_json(conn, {"status": "denied"})
                 return
             if session.closed.is_set():
@@ -289,6 +365,30 @@ class Host:
             with self._lock:
                 self._session = None
 
+    def _ask(self, session: Session) -> bool:
+        """Pede a autorizacao e, enquanto isso, percebe se quem pediu foi
+        embora, para nao deixar o computador ocupado a toa."""
+        answered = threading.Event()
+
+        def watch() -> None:
+            while not answered.is_set() and not session.closed.is_set():
+                try:
+                    # Nada e enviado por quem espera: se ha algo para ler, e
+                    # o fim da conexao. So select, pois ler e escrever no
+                    # mesmo socket TLS em duas threads nao e seguro.
+                    if select.select([session.video], [], [], 0.2)[0]:
+                        session.closed.set()
+                except (OSError, ValueError):
+                    session.closed.set()
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            return self.on_request(session.ip, session.closed)
+        finally:
+            answered.set()
+            watcher.join()
+
     def _monitor(self, sct) -> dict:
         index = self.monitor if 0 <= self.monitor < len(sct.monitors) else 1
         return sct.monitors[index]
@@ -306,6 +406,7 @@ class Host:
                     shot = sct.grab(self._monitor(sct))
                 except mss.exception.ScreenShotError:
                     # O Windows recusa a captura durante bloqueio de tela/UAC.
+                    send_frame(session.video, FRAME_KEEPALIVE, b"")
                     session.closed.wait(0.5)
                     continue
                 image = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
@@ -316,7 +417,8 @@ class Host:
 
     # ----- controle: mouse e teclado -----
 
-    def _handle_control(self, conn, ip: str) -> None:
+    def _handle_control(self, connection: Connection) -> None:
+        conn, ip = connection.sock, connection.ip
         token = recv_json(conn).get("token")
         with self._lock:
             session = self._session
@@ -329,6 +431,7 @@ class Host:
         send_json(conn, {"status": "ok" if ok else "denied"})
         if not ok:
             return
+        connection.authenticated()
 
         with mss.MSS() as sct:
             monitor = self._monitor(sct)

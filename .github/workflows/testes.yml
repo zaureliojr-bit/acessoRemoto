@@ -28,7 +28,13 @@ jobs:
           pip install -r requirements.txt pyinstaller
 
       - name: Testes
+        env:
+          TESTE_JANELA: "1"
         run: python -m unittest discover -s tests -v
+
+      - name: Definir versao de teste
+        shell: bash
+        run: echo "APP_VERSION = \"teste-$(git rev-parse --short HEAD)\"" > version.py
 
       - name: Build AcessoRemoto.exe
         run: pyinstaller --onefile --noconsole --name AcessoRemoto app.py

@@ -5,7 +5,6 @@ import io
 import json
 import secrets
 import socket
-import ssl
 import sys
 import threading
 import tkinter as tk
@@ -13,7 +12,14 @@ import tkinter as tk
 from PIL import Image, ImageTk
 
 from area_transferencia import CHECK_INTERVAL_MS, ClipboardSync, is_valid_text
-from common import FRAME_CLIPBOARD, FRAME_IMAGE, recv_frame, recv_json, send_json
+from common import (
+    FRAME_CLIPBOARD,
+    FRAME_IMAGE,
+    PROTOCOL_VERSION,
+    recv_frame,
+    recv_json,
+    send_json,
+)
 from seguranca import create_client_context, derive_key, make_proof, proof_matches
 from teclado import KeyForwarder
 
@@ -22,7 +28,13 @@ CONNECT_TIMEOUT = 5
 AUTHORIZATION_TIMEOUT = 45
 VIDEO_TIMEOUT = 15
 
+VERSION_MESSAGE = (
+    "Os dois computadores estão com versões diferentes do programa. "
+    "Instale a mesma versão nos dois."
+)
+
 STATUS_MESSAGES = {
+    "version": VERSION_MESSAGE,
     "wrong": "Senha incorreta.",
     "blocked": "Muitas tentativas erradas. Aguarde um minuto e tente de novo.",
     "denied": "O acesso não foi autorizado no outro computador.",
@@ -38,9 +50,14 @@ def _open_tls(host: str, port: int):
     sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
     try:
         return create_client_context().wrap_socket(sock)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # Alguem atendeu na porta, mas nao fala TLS: versoes antigas do
+        # programa ora encerram a conexao, ora ficam mudas.
         sock.close()
-        raise
+        raise ConnectionFailed(
+            "O outro computador respondeu, mas não completou a conexão segura. "
+            "Ele deve estar com uma versão antiga do programa: instale a mesma versão nos dois."
+        ) from exc
 
 
 def _check_status(reply: dict) -> None:
@@ -58,10 +75,13 @@ def open_connection(host: str, password: str, video_port: int, control_port: int
         socks.append(video)
         cert = video.getpeercert(binary_form=True)
         challenge = recv_json(video)
+        if challenge.get("version") != PROTOCOL_VERSION:
+            raise ConnectionFailed(VERSION_MESSAGE)
         key = derive_key(password, bytes.fromhex(challenge["salt"]))
         nonce = secrets.token_hex(16)
         send_json(video, {
-            "proof": make_proof(key, "cliente", challenge["nonce"], cert), "nonce": nonce,
+            "version": PROTOCOL_VERSION, "nonce": nonce,
+            "proof": make_proof(key, "cliente", challenge["nonce"], cert),
         })
         video.settimeout(AUTHORIZATION_TIMEOUT)
         reply = recv_json(video)
@@ -79,11 +99,6 @@ def open_connection(host: str, password: str, video_port: int, control_port: int
     except BaseException as exc:
         for sock in socks:
             sock.close()
-        if isinstance(exc, ssl.SSLError):
-            raise ConnectionFailed(
-                "O outro computador parece estar com uma versão antiga do programa. "
-                "Atualize os dois."
-            ) from exc
         if isinstance(exc, TimeoutError):
             raise ConnectionFailed("O outro computador não respondeu.") from exc
         if isinstance(exc, OSError):
@@ -95,7 +110,12 @@ def open_connection(host: str, password: str, video_port: int, control_port: int
         raise
 
 
-# ---------- Redireciona Alt+Tab / tecla Windows para a maquina remota ----------
+# ---------- Redireciona Alt+Tab, Alt+F4 e tecla Windows para a maquina remota ----------
+
+_VK_TAB = 0x09
+_VK_F4 = 0x73
+_VK_LWIN = 0x5B
+_VK_RWIN = 0x5C
 
 IS_WINDOWS = sys.platform.startswith("win")
 
@@ -110,10 +130,7 @@ if IS_WINDOWS:
     _WM_KEYUP = 0x0101
     _WM_SYSKEYDOWN = 0x0104
     _WM_SYSKEYUP = 0x0105
-    _VK_TAB = 0x09
     _VK_MENU = 0x12
-    _VK_LWIN = 0x5B
-    _VK_RWIN = 0x5C
 
     class _KBDLLHOOKSTRUCT(ctypes.Structure):
         _fields_ = [
@@ -142,7 +159,7 @@ if IS_WINDOWS:
 
 
 class AltTabRedirector:
-    """No Windows, impede que Alt+Tab e a tecla Windows troquem de janela
+    """No Windows, impede que Alt+Tab, Alt+F4 e a tecla Windows ajam
     na maquina local enquanto uma janela de visualizacao remota estiver em
     primeiro plano, encaminhando essas teclas para a maquina remota em vez
     disso. Sem isso, o Windows local intercepta Alt+Tab antes mesmo do
@@ -155,15 +172,15 @@ class AltTabRedirector:
     essa comparacao direta se mostrou pouco confiavel na pratica.
     """
 
-    _active_send_event = None
+    _active_keys = None  # KeyForwarder da janela em uso
     _hook_handle = None
     _hook_proc = None
 
     @classmethod
-    def activate(cls, send_key_event) -> None:
+    def activate(cls, keys: KeyForwarder) -> None:
         if not IS_WINDOWS:
             return
-        cls._active_send_event = send_key_event
+        cls._active_keys = keys
         if cls._hook_handle is None:
             try:
                 cls._hook_proc = _LowLevelKeyboardProc(cls._callback)
@@ -174,23 +191,38 @@ class AltTabRedirector:
                 cls._hook_handle = None
 
     @classmethod
-    def deactivate(cls, send_key_event) -> None:
+    def deactivate(cls, keys: KeyForwarder) -> None:
         if not IS_WINDOWS:
             return
-        if cls._active_send_event == send_key_event:  # "is" falha com metodos
-            cls._active_send_event = None
+        if cls._active_keys is keys:
+            cls._active_keys = None
+
+    @classmethod
+    def redirect(cls, vk: int, down: bool, alt_down: bool) -> bool:
+        """Envia a tecla para a maquina remota, se for o caso. Retorna se o
+        Windows local deve ignora-la."""
+        keys = cls._active_keys
+        if keys is None:
+            return False
+        if vk in (_VK_LWIN, _VK_RWIN):
+            name = "super"
+        elif vk in (_VK_TAB, _VK_F4):
+            name = "tab" if vk == _VK_TAB else "f4"
+            # O Alt pode ser solto antes da outra tecla.
+            if not alt_down and not (keys.is_captured(name) and not down):
+                return False
+        else:
+            return False
+        keys.send_captured(name, down)
+        return True
 
     @classmethod
     def _callback(cls, code, wparam, lparam):
-        if code == 0 and cls._active_send_event is not None:
+        if code == 0 and cls._active_keys is not None:
             try:
                 vk = lparam.contents.vkCode
                 down = wparam in (_WM_KEYDOWN, _WM_SYSKEYDOWN)
-                if vk == _VK_TAB and (_user32.GetAsyncKeyState(_VK_MENU) & 0x8000):
-                    cls._active_send_event({"type": "key", "key": "tab", "pressed": down})
-                    return 1
-                if vk in (_VK_LWIN, _VK_RWIN):
-                    cls._active_send_event({"type": "key", "key": "super", "pressed": down})
+                if cls.redirect(vk, down, bool(_user32.GetAsyncKeyState(_VK_MENU) & 0x8000)):
                     return 1
             except Exception:
                 pass
@@ -247,6 +279,10 @@ class ViewerWindow(tk.Toplevel):
         self.label.bind("<Button-2>", lambda e: self.on_click("middle", True))
         self.label.bind("<ButtonRelease-2>", lambda e: self.on_click("middle", False))
         self.label.bind("<MouseWheel>", self.on_scroll)
+        if self.tk.call("tk", "windowingsystem") == "x11":
+            # No Linux a rolagem chega como os botoes 4 e 5 do mouse.
+            self.label.bind("<Button-4>", lambda e: self.scroll(1))
+            self.label.bind("<Button-5>", lambda e: self.scroll(-1))
         self.bind("<KeyPress>", self.keys.press)
         self.bind("<KeyRelease>", self.keys.release)
         self.bind("<FocusIn>", self.on_focus_in)
@@ -356,7 +392,9 @@ class ViewerWindow(tk.Toplevel):
         self.send_event({"type": "click", "button": button, "pressed": pressed})
 
     def on_scroll(self, event) -> None:
-        direction = 1 if event.delta > 0 else -1
+        self.scroll(1 if event.delta > 0 else -1)
+
+    def scroll(self, direction: int) -> None:
         self.send_event({"type": "scroll", "dx": 0, "dy": direction})
 
     def _check_clipboard(self) -> None:
@@ -375,20 +413,20 @@ class ViewerWindow(tk.Toplevel):
             self.send_event({"type": "clipboard", "text": text})
 
     def on_focus_in(self, _event) -> None:
-        AltTabRedirector.activate(self.send_event)
+        AltTabRedirector.activate(self.keys)
         self._focused = True
         self._send_clipboard()
 
     def on_focus_out(self, _event) -> None:
         self._focused = False
-        AltTabRedirector.deactivate(self.send_event)
+        AltTabRedirector.deactivate(self.keys)
         self.keys.release_all()
 
     def on_close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        AltTabRedirector.deactivate(self.send_event)
+        AltTabRedirector.deactivate(self.keys)
         self.keys.release_all()
         for sock in (self.control_sock, self.video_sock):
             try:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from teclado import KeyForwarder, translate_key
+from visualizador import AltTabRedirector
 
 
 def ev(keycode, keysym, char=""):
@@ -22,7 +23,9 @@ class TranslateKeyTest(unittest.TestCase):
             ("Return", "\r", "enter"), ("KP_Enter", "\r", "enter"),
             ("KP_5", "5", "5"), ("KP_Add", "+", "+"), ("KP_Left", "", "left"),
             ("KP_Prior", "", "page_up"), ("Insert", "", "insert"),
-            ("F5", "", "f5"), ("F12", "", "f12"), ("Control_L", "", "control"),
+            ("F5", "", "f5"), ("F12", "", "f12"), ("Print", "", "print_screen"),
+            ("App", "", "menu"), ("Menu", "", "menu"), ("Pause", "\x13", "pause"),
+            ("Num_Lock", "", "num_lock"), ("Control_L", "", "control"),
             ("dead_acute", "", None), ("XF86AudioPlay", "", None),
         ]:
             with self.subTest(keysym=keysym, char=char):
@@ -53,9 +56,57 @@ class KeyForwarderTest(unittest.TestCase):
         self.keys.release_all()
         self.assertEqual(self.sent[2:], [("control", False), ("c", False)])
 
+    def test_altgr_envia_so_o_caractere(self):
+        self.keys.press(ev(17, "Control_L"))
+        self.keys.press(ev(18, "Alt_R"))
+        self.keys.press(ev(81, "slash", "/"))
+        self.assertEqual(
+            self.sent[2:], [("alt", False), ("control", False), ("/", True)]
+        )
+
+    def test_ctrl_alt_letra_continua_atalho(self):
+        self.keys.press(ev(17, "Control_L"))
+        self.keys.press(ev(18, "Alt_L"))
+        self.keys.press(ev(84, "t", "\x14"))
+        self.assertEqual(self.sent, [("control", True), ("alt", True), ("t", True)])
+
+    def test_print_screen_so_ao_soltar(self):
+        self.keys.release(ev(44, "Print"))
+        self.assertEqual(self.sent, [("print_screen", True), ("print_screen", False)])
+
     def test_tab_do_redirecionador_e_solto(self):
         self.keys.release(ev(9, "Tab", "\t"))
         self.assertEqual(self.sent, [("tab", False)])
+
+
+
+class RedirectorTest(unittest.TestCase):
+    TAB, F4, WIN = 0x09, 0x73, 0x5B
+
+    def setUp(self):
+        self.sent = []
+        self.keys = KeyForwarder(lambda e: self.sent.append((e["key"], e["pressed"])))
+        AltTabRedirector._active_keys = self.keys
+        self.addCleanup(setattr, AltTabRedirector, "_active_keys", None)
+
+    def test_tecla_windows_solta_ao_perder_foco(self):
+        self.assertTrue(AltTabRedirector.redirect(self.WIN, True, False))
+        self.keys.release_all()
+        self.assertEqual(self.sent, [("super", True), ("super", False)])
+
+    def test_alt_f4_e_alt_tab(self):
+        for vk, name in ((self.F4, "f4"), (self.TAB, "tab")):
+            self.sent.clear()
+            self.assertFalse(AltTabRedirector.redirect(vk, True, False))  # sem Alt
+            self.assertTrue(AltTabRedirector.redirect(vk, True, True))
+            self.assertTrue(AltTabRedirector.redirect(vk, False, False))  # Alt solto antes
+            self.assertEqual(self.sent, [(name, True), (name, False)])
+            self.keys.release_all()
+            self.assertEqual(len(self.sent), 2)
+
+    def test_sem_janela_ativa_nao_captura(self):
+        AltTabRedirector._active_keys = None
+        self.assertFalse(AltTabRedirector.redirect(self.WIN, True, False))
 
 
 if __name__ == "__main__":
