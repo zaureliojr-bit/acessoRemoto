@@ -70,10 +70,6 @@ class KeyForwarderTest(unittest.TestCase):
         self.keys.press(ev(84, "t", "\x14"))
         self.assertEqual(self.sent, [("control", True), ("alt", True), ("t", True)])
 
-    def test_print_screen_so_ao_soltar(self):
-        self.keys.release(ev(44, "Print"))
-        self.assertEqual(self.sent, [("print_screen", True), ("print_screen", False)])
-
     def test_tab_do_redirecionador_e_solto(self):
         self.keys.release(ev(9, "Tab", "\t"))
         self.assertEqual(self.sent, [("tab", False)])
@@ -108,6 +104,11 @@ class RedirectorTest(unittest.TestCase):
         self.assertTrue(AltTabRedirector.redirect(self.LALT, True, False))
         self.assertTrue(AltTabRedirector.redirect(self.LALT, False, False))
         self.assertEqual(self.sent, [("alt", True), ("alt", False)])
+
+    def test_print_screen(self):
+        self.assertTrue(AltTabRedirector.redirect(0x2C, True, False))
+        self.assertTrue(AltTabRedirector.redirect(0x2C, False, False))
+        self.assertEqual(self.sent, [("print_screen", True), ("print_screen", False)])
 
     def test_solta_o_que_foi_apertado_antes_do_foco(self):
         for vk in (self.LALT, self.WIN):

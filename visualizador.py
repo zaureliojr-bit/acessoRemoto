@@ -117,6 +117,7 @@ _VK_F4 = 0x73
 _VK_LWIN = 0x5B
 _VK_RWIN = 0x5C
 _VK_LALT = 0xA4
+_VK_SNAPSHOT = 0x2C  # Print Screen; o Windows nao a entrega a janela
 
 IS_WINDOWS = sys.platform.startswith("win")
 
@@ -210,7 +211,7 @@ class AltTabRedirector:
         # seguintes iriam para o menu. O direito passa, por causa do AltGr.
         name = {
             _VK_LWIN: "super", _VK_RWIN: "super", _VK_LALT: "alt",
-            _VK_TAB: "tab", _VK_F4: "f4",
+            _VK_TAB: "tab", _VK_F4: "f4", _VK_SNAPSHOT: "print_screen",
         }.get(vk)
         if name is None:
             return False

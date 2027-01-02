@@ -137,7 +137,8 @@ Opções úteis do `server.py`: `--monitor N` (monitor a capturar),
 ## Alt+Tab, Alt+F4 e tecla Windows
 
 Enquanto a janela de visualização remota estiver em primeiro plano (na
-máquina que está controlando), Alt+Tab, Alt+F4 e a tecla Windows são capturadas
+máquina que está controlando), as combinações com o Alt esquerdo (Alt+Tab, Alt+F4), a tecla Windows e
+o Print Screen são capturados
 antes de chegar ao Windows local e reenviadas para a máquina remota —
 assim quem está sendo controlado é a máquina remota, não a sua. Esse
 recurso só existe no Windows (é uma limitação do próprio sistema

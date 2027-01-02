@@ -83,9 +83,6 @@ class KeyForwarder:
         key = self._held.pop(event.keycode, None)
         if key is None:
             key = translate_key(event.keysym, event.char)
-            if key == "print_screen":
-                # O Windows so avisa os programas quando ela e solta.
-                self._send(key, True)
         if key is not None:
             self._send(key, False)
 
