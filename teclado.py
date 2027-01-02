@@ -66,7 +66,7 @@ class KeyForwarder:
         key = translate_key(event.keysym, event.char)
         if key is None:
             return
-        if key == event.char and {"control", "alt"} <= set(self._held.values()):
+        if key == event.char and self._altgr_held():
             # No Windows, AltGr chega como Ctrl+Alt. Um caractere imprimivel
             # com os dois pressionados ja e o resultado do AltGr (ex.: "/");
             # com eles pressionados a outra maquina leria um atalho.
@@ -88,6 +88,12 @@ class KeyForwarder:
                 self._send(key, True)
         if key is not None:
             self._send(key, False)
+
+    def _altgr_held(self) -> bool:
+        # So o Alt direito chega a janela; o esquerdo e capturado antes, e
+        # com ele Ctrl+Alt+1, por exemplo, continua sendo um atalho.
+        names = {name for code, name in self._held.items() if not isinstance(code, tuple)}
+        return {"control", "alt"} <= names
 
     def _release_named(self, *names) -> None:
         # Alt antes de Ctrl: soltar o Alt sozinho abriria o menu do programa.

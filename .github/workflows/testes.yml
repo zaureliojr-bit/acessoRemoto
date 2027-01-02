@@ -28,6 +28,7 @@ jobs:
           pip install -r requirements.txt pyinstaller
 
       - name: Testes
+        timeout-minutes: 5
         env:
           TESTE_JANELA: "1"
         run: python -m unittest discover -s tests -v

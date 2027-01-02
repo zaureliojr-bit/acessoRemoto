@@ -2,6 +2,7 @@
 
 So roda no GitHub Actions (ou com TESTE_JANELA=1): digita na maquina."""
 
+import faulthandler
 import json
 import os
 import socket
@@ -24,6 +25,9 @@ WINDOWS = sys.platform.startswith("win")
 @unittest.skipUnless(os.environ.get("TESTE_JANELA"), "defina TESTE_JANELA=1")
 class WindowTest(unittest.TestCase):
     def setUp(self):
+        # Se algo prender a janela, mostra onde e encerra em vez de esperar.
+        faulthandler.dump_traceback_later(40, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
         self.root = tk.Tk()
         self.addCleanup(self.root.destroy)
         self.peers = []
@@ -90,13 +94,21 @@ class WindowTest(unittest.TestCase):
 
     @unittest.skipUnless(WINDOWS, "captura de teclas so existe no Windows")
     def test_teclas_do_windows_vao_para_o_remoto(self):
-        self.assert_typed(self.type(Key.alt_l, Key.f4), "alt", "f4")
-        self.assertTrue(self.window.winfo_exists())
-        self.assertFalse(self.window._closed)
-        self.assert_typed(self.type(Key.alt_l, Key.tab), "alt", "tab")
-        self.assertIsNotNone(self.window.focus_get())
-        self.assert_typed(self.type(Key.cmd), "super")
-        self.assert_typed(self.type(Key.print_screen), "print_screen")
+        for keys, names in (
+            ((Key.alt_l, Key.f4), ("alt", "f4")),
+            ((Key.alt_l, Key.tab), ("alt", "tab")),
+            ((Key.alt_l, Key.space), ("alt", "space")),
+            ((Key.alt_l, "f"), ("alt", "f")),
+            ((Key.alt_l,), ("alt",)),
+            ((Key.cmd,), ("super",)),
+            ((Key.print_screen,), ("print_screen",)),
+        ):
+            with self.subTest(names=names):
+                print(names, file=sys.stderr, flush=True)
+                self.assert_typed(self.type(*keys), *names)
+                self.assertFalse(self.window._closed)
+                # A janela segue recebendo teclas: nenhum menu abriu.
+                self.assert_typed(self.type("a"), "a")
 
     @unittest.skipUnless(WINDOWS, "AltGr chega como Ctrl+Alt so no Windows")
     def test_altgr_no_teclado_abnt2(self):

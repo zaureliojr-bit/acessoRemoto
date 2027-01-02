@@ -116,6 +116,7 @@ _VK_TAB = 0x09
 _VK_F4 = 0x73
 _VK_LWIN = 0x5B
 _VK_RWIN = 0x5C
+_VK_LALT = 0xA4
 
 IS_WINDOWS = sys.platform.startswith("win")
 
@@ -204,14 +205,20 @@ class AltTabRedirector:
         keys = cls._active_keys
         if keys is None:
             return False
-        if vk in (_VK_LWIN, _VK_RWIN):
-            name = "super"
-        elif vk in (_VK_TAB, _VK_F4):
-            name = "tab" if vk == _VK_TAB else "f4"
-            # O Alt pode ser solto antes da outra tecla.
-            if not alt_down and not (keys.is_captured(name) and not down):
-                return False
-        else:
+        # O Alt esquerdo e capturado inteiro: se o Windows visse o Alt ser
+        # apertado e solto sozinho, abriria o menu da janela e as teclas
+        # seguintes iriam para o menu. O direito passa, por causa do AltGr.
+        name = {
+            _VK_LWIN: "super", _VK_RWIN: "super", _VK_LALT: "alt",
+            _VK_TAB: "tab", _VK_F4: "f4",
+        }.get(vk)
+        if name is None:
+            return False
+        if down and name in ("tab", "f4") and not alt_down:
+            return False  # sem Alt (direito), a janela recebe normalmente
+        if not down and not keys.is_captured(name):
+            # Apertada antes de a janela ter o foco: o Windows local viu
+            # apertar e precisa ver soltar.
             return False
         keys.send_captured(name, down)
         return True
@@ -248,6 +255,8 @@ class ViewerWindow(tk.Toplevel):
         self.control_sock = control_sock
         self.on_lost = on_lost  # chamado se a conexao cair sozinha
         self._closed = False
+        self._poll_timer = None
+        self._clipboard_timer = None
 
         # A thread de video so guarda o ultimo frame; quem desenha e a
         # thread da interface. Se ela atrasar, frames velhos sao descartados.
@@ -335,7 +344,7 @@ class ViewerWindow(tk.Toplevel):
             if self.on_lost:
                 self.on_lost()
             return
-        self.after(15, self._poll)
+        self._poll_timer = self.after(15, self._poll)
 
     def _set_image(self, image) -> None:
         first = self.remote_size is None
@@ -401,7 +410,7 @@ class ViewerWindow(tk.Toplevel):
         if self._closed:
             return
         self._send_clipboard()
-        self.after(CHECK_INTERVAL_MS, self._check_clipboard)
+        self._clipboard_timer = self.after(CHECK_INTERVAL_MS, self._check_clipboard)
 
     def _send_clipboard(self) -> None:
         # So com a janela em uso: o que e copiado aqui enquanto se trabalha
@@ -426,6 +435,9 @@ class ViewerWindow(tk.Toplevel):
         if self._closed:
             return
         self._closed = True
+        for timer in (self._poll_timer, self._clipboard_timer):
+            if timer is not None:
+                self.after_cancel(timer)
         AltTabRedirector.deactivate(self.keys)
         self.keys.release_all()
         for sock in (self.control_sock, self.video_sock):

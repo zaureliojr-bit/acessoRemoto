@@ -81,7 +81,7 @@ class KeyForwarderTest(unittest.TestCase):
 
 
 class RedirectorTest(unittest.TestCase):
-    TAB, F4, WIN = 0x09, 0x73, 0x5B
+    TAB, F4, WIN, LALT = 0x09, 0x73, 0x5B, 0xA4
 
     def setUp(self):
         self.sent = []
@@ -103,6 +103,21 @@ class RedirectorTest(unittest.TestCase):
             self.assertEqual(self.sent, [(name, True), (name, False)])
             self.keys.release_all()
             self.assertEqual(len(self.sent), 2)
+
+    def test_alt_esquerdo_nunca_chega_sozinho_ao_windows(self):
+        self.assertTrue(AltTabRedirector.redirect(self.LALT, True, False))
+        self.assertTrue(AltTabRedirector.redirect(self.LALT, False, False))
+        self.assertEqual(self.sent, [("alt", True), ("alt", False)])
+
+    def test_solta_o_que_foi_apertado_antes_do_foco(self):
+        for vk in (self.LALT, self.WIN):
+            self.assertFalse(AltTabRedirector.redirect(vk, False, False))
+
+    def test_ctrl_alt_esquerdo_numero_continua_atalho(self):
+        self.keys.press(ev(17, "Control_L"))
+        AltTabRedirector.redirect(self.LALT, True, False)
+        self.keys.press(ev(49, "1", "1"))
+        self.assertEqual(self.sent, [("control", True), ("alt", True), ("1", True)])
 
     def test_sem_janela_ativa_nao_captura(self):
         AltTabRedirector._active_keys = None
