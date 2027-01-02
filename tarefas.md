@@ -18,11 +18,22 @@ Lista usada pela skill `caca-bugs` (`.claude/skills/caca-bugs`). Conferir com:
   - onde: teclado.py :: def release_all(self)
   - caminho: segurar Ctrl e trocar de janela
   - prova: test_perda_de_foco_solta_tudo_uma_vez e test_queda_solta_teclas_e_libera_nova_sessao
-- [/] Alt+Tab e tecla Windows vão para o remoto e voltam ao PC local ao sair
-  - motivo: lógica testada, falta testar com teclado real; tecla Windows segurada na perda de foco fica presa no remoto
-- [ ] AltGr (`/` e `?` em alguns teclados) funciona no outro computador
-- [ ] Alt+F4 fecha o programa remoto, e não a janela local
-- [ ] Print Screen, Menu, Pause e Num Lock são enviados
+- [x] Alt+Tab e tecla Windows vão para o remoto e voltam ao PC local ao sair
+  - onde: visualizador.py :: def redirect(cls
+  - caminho: janela remota > Alt+Tab
+  - prova: tests/test_janela.py, teclas reais no Windows do GitHub; test_tecla_windows_solta_ao_perder_foco e test_sem_janela_ativa_nao_captura
+- [x] AltGr (`/` e `?` em alguns teclados) funciona no outro computador
+  - onde: teclado.py :: def _altgr_held(self)
+  - caminho: janela remota > AltGr+Q no teclado ABNT2
+  - prova: tests/test_janela.py, teclas reais no Windows do GitHub, test_altgr_no_teclado_abnt2
+- [x] Alt+F4 fecha o programa remoto, e não a janela local
+  - onde: visualizador.py :: _VK_LALT: "alt"
+  - caminho: janela remota > Alt+F4
+  - prova: tests/test_janela.py, teclas reais no Windows do GitHub
+- [x] Print Screen, Menu, Pause e Num Lock são enviados
+  - onde: host.py :: "print_screen": Key.print_screen
+  - caminho: janela remota > Print Screen
+  - prova: tests/test_janela.py, teclas reais no Windows do GitHub (Print Screen); test_teclas (Menu, Pause e Num Lock, só a tradução)
 - [ ] Conferido entre dois computadores Windows reais, com acentos e Ç
 
 ## 2. Fazer as melhorias
@@ -52,13 +63,34 @@ Lista usada pela skill `caca-bugs` (`.claude/skills/caca-bugs`). Conferir com:
   - onde: host.py :: self.origin[0]
   - caminho: clicar com o botão do meio na janela remota
   - prova: test_origem_do_monitor, test_evento_invalido_nao_derruba_controle e teste da interface no Linux
-- [ ] Bloqueio de tela ou aviso do Windows por mais de 15 segundos não derruba o acesso
-- [ ] Versão antiga no outro computador gera aviso claro para atualizar
-- [ ] O .exe de teste não oferece uma versão mais antiga como se fosse nova
-- [ ] Quem cancela o pedido de acesso pode tentar de novo sem esperar
-- [ ] Rolagem do mouse funciona quando quem controla usa Linux
-- [ ] O IP aparece certo em rede sem internet
-- [ ] Conexões sem senha têm limite de quantidade
+- [x] Bloqueio de tela ou aviso do Windows por mais de 15 segundos não derruba o acesso
+  - onde: host.py :: FRAME_KEEPALIVE, b""
+  - caminho: bloquear a tela do computador acessado
+  - prova: test_captura_recusada_mantem_conexao (falha de captura simulada)
+- [x] Versão antiga no outro computador gera aviso claro para atualizar
+  - onde: visualizador.py :: VERSION_MESSAGE
+  - caminho: conectar num computador com a versão antiga
+  - prova: test_versao_antiga_tem_aviso_claro e 20 tentativas contra a versão publicada
+- [x] O .exe de teste não oferece uma versão mais antiga como se fosse nova
+  - onde: app.py :: def is_test_build(
+  - caminho: Verificar atualizações
+  - prova: test_versao_de_teste_nao_oferece_download
+- [x] Quem cancela o pedido de acesso pode tentar de novo sem esperar
+  - onde: host.py :: def _ask(self
+  - caminho: fechar o programa enquanto espera a autorização
+  - prova: test_desistir_do_pedido_libera_o_computador
+- [x] Rolagem do mouse funciona quando quem controla usa Linux
+  - onde: visualizador.py :: "<Button-4>"
+  - caminho: janela remota > rolar
+  - prova: tests/test_janela.py, test_rolagem (Linux e Windows)
+- [x] O IP aparece certo em rede sem internet
+  - onde: app.py :: def local_ip():
+  - caminho: abrir o programa sem internet
+  - prova: test_rede_sem_internet (rede simulada)
+- [x] Conexões sem senha têm limite de quantidade
+  - onde: host.py :: class PendingConnections:
+  - caminho: automático
+  - prova: test_limite_de_conexoes_sem_senha e test_conexao_parada_expira
 - [ ] Transferir arquivos
 - [ ] Escolher o monitor no aplicativo
 - [ ] Assinatura digital do .exe
